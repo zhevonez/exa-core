@@ -1,0 +1,72 @@
+[package]
+name = "exa-core"
+version = "0.3.1"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Shared modular foundation library for Exa* Pumpkin MC plugins (WASM/WASI P3)"
+
+[lib]
+crate-type = ["rlib"]
+
+[features]
+default = []
+
+# Форматирование TextComponent и префиксы плагина
+text = []
+
+# Устойчивые JSON-конфиги с авто-миграцией, .broken-бэкапом и reload()
+config = ["dep:serde", "dep:serde_json"]
+
+# DirtyStore, ShardedPlayerStore (players/<uuid>.json) и NdjsonLog
+storage = ["dep:serde", "dep:serde_json"]
+
+# Мультиязычность: строки и массивы строк (lore), авто-миграция, выбор игрока и CommandSender
+i18n = ["text", "storage", "dep:serde", "dep:serde_json"]
+
+# Сериализуемый NbtTree и снимки ItemStack (to_nbt / from_nbt)
+nbt = ["dep:serde", "dep:serde_json"]
+
+# Универсальный GUI-движок + ConfirmScreen
+gui = []
+
+# Хелперы частых команд (about, help, reload, lang, checkupdate)
+commands = ["text"]
+
+# Типизированная IPC-шина между плагинами Exa*
+ipc = ["dep:serde", "dep:serde_json"]
+
+# Асинхронная проверка обновлений через GitHub Releases API (wasi:http@0.3.0)
+updater = ["dep:wasi-fetch", "dep:serde", "dep:serde_json"]
+
+# Высокоуровневый фасад ExaApp (опционально подхватывает gui/updater, если они включены)
+app = ["text", "config", "storage", "i18n", "commands"]
+
+full = [
+    "text",
+    "config",
+    "storage",
+    "i18n",
+    "nbt",
+    "gui",
+    "commands",
+    "ipc",
+    "updater",
+    "app",
+]
+
+[dependencies]
+pumpkin-plugin-api = { git = "https://github.com/Pumpkin-MC/Pumpkin", rev = "55df667f", package = "pumpkin-plugin-api" }
+tracing = "0.1"
+
+serde = { version = "1.0", features = ["derive"], optional = true }
+serde_json = { version = "1.0", optional = true }
+wasi-fetch = { version = "0.2", optional = true }
+
+[dev-dependencies]
+serde = { version = "1.0", features = ["derive"] }
+
+[[example]]
+name = "smoke_plugin"
+path = "examples/smoke_plugin.rs"
+crate-type = ["cdylib"]
+required-features = ["full"]
