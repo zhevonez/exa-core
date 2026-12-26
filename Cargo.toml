@@ -1,6 +1,6 @@
 [package]
 name = "exa-core"
-version = "0.4.5"
+version = "0.4.6"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Shared modular foundation library for Exa* Pumpkin MC plugins (WASM/WASI P3)"
@@ -47,8 +47,8 @@ gui = []
 # Хелперы частых команд (about, help, reload, lang, checkupdate)
 commands = ["text"]
 
-# Типизированная IPC-шина между плагинами Exa*
-ipc = ["dep:serde", "dep:serde_json"]
+# Типизированная бинарная IPC-шина v2 между плагинами Exa*
+ipc = ["dep:serde", "dep:postcard"]
 
 # Асинхронная проверка обновлений через GitHub Releases API (wasi:http@0.3.0)
 updater = ["dep:wasi-fetch", "dep:serde", "dep:serde_json"]
