@@ -4,8 +4,10 @@ pub mod cooldown;
 pub mod error;
 pub mod fs_safe;
 pub mod keyed_tasks;
+pub mod money;
 pub mod pending;
 pub mod perm;
+pub mod ranked_index;
 pub mod time_fmt;
 pub mod uuid;
 
@@ -26,6 +28,12 @@ pub mod log_store;
 
 #[cfg(feature = "storage")]
 pub mod storage;
+
+#[cfg(feature = "storage")]
+pub mod spatial_journal;
+
+#[cfg(feature = "storage")]
+pub mod transfer_wal;
 
 #[cfg(feature = "spatial")]
 pub mod spatial;
@@ -135,20 +143,23 @@ pub mod prelude {
     pub use crate::cooldown::CooldownMap;
     pub use crate::error::{ExaError, Result as ExaResult};
     pub use crate::keyed_tasks::KeyedTasks;
+    pub use crate::money::Money;
     pub use crate::pending::PendingMap;
     pub use crate::fs_safe::{PluginFs, SafeRead, SafeReadBytes, SafeWrite};
     pub use crate::perm::{PermBuilder, PermRegistry};
+    pub use crate::ranked_index::RankedIndex;
     pub use crate::time_fmt::{
         format_duration, format_duration_compact, format_ticks_mm_ss, format_time_ago,
-        format_time_diff, format_utc_date, parse_duration, unix_timestamp_secs, utc_date_ymd,
+        format_time_diff, format_utc_date, format_utc_datetime, parse_duration,
+        unix_timestamp_secs, utc_date_ymd,
     };
     pub use crate::uuid::ExaUuid;
 
     #[cfg(feature = "text")]
     pub use crate::text::{
-        ChatPaginator, ExaIcons, ExaPrefix, ExaTheme, PrefixStyle, ThemePreset, format_bytes,
-        format_compact, gradient_rgb, legacy, legacy_no_italic, msg, prefixed, pumpkin_gradient,
-        progress_bar,
+        ChatPaginator, ExaIcons, ExaPrefix, ExaTheme, PrefixStyle, ThemePreset, clickable_command,
+        clickable_url, format_bytes, format_compact, gradient_rgb, legacy, legacy_no_italic, msg,
+        prefixed, pumpkin_gradient, progress_bar,
     };
 
     #[cfg(feature = "config")]
@@ -164,6 +175,16 @@ pub mod prelude {
     pub use crate::storage::{
         AutoSaveHandle, DirtyStore, JsonFormat, NdjsonLog, ShardedPlayerStore, StorageFormat,
     };
+
+    #[cfg(feature = "storage")]
+    pub use crate::spatial_journal::{
+        JOURNAL_RECORD_SIZE, JournalActor, JournalRecord, JournalStats, PruneStats,
+        REGION_COORD_SHIFT, RadiusQuery, RadiusQueryReport, SpatialJournal, region_coords,
+        sanitize_world_name,
+    };
+
+    #[cfg(feature = "storage")]
+    pub use crate::transfer_wal::{AtomicTransferWal, PendingTransfer};
 
     #[cfg(feature = "spatial")]
     pub use crate::spatial::{BlockKey, ChunkKey, ChunkSpatialIndex, CuboidRegion, ExaPos};
@@ -202,7 +223,7 @@ pub mod prelude {
     pub use crate::commands::ExaPlayerSuggest;
 
     #[cfg(feature = "ipc")]
-    pub use crate::ipc_bus::{ExaIpcEnvelope, ExaIpcRouter};
+    pub use crate::ipc_bus::{ExaIpcRouter, IpcError, IpcErrorCode, IpcRequest, IpcResult};
 
     #[cfg(feature = "updater")]
     pub use crate::updater::{GitHubUpdater, UpdateCheckResult, UpdateInfo};

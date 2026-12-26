@@ -217,8 +217,8 @@ impl PluginFs {
         }
     }
 
-    /// Дописывает строку в конец файла (без автоматического перевода строки).
-    pub fn append_str(&self, relative: impl AsRef<Path>, content: &str) -> Result<SafeWrite> {
+    /// Дописывает сырые байты в конец файла (удобно для бинарного WAL и журналов).
+    pub fn append_bytes(&self, relative: impl AsRef<Path>, data: &[u8]) -> Result<SafeWrite> {
         let path = self.resolve(relative);
         if let Some(denied) = self.ensure_parent_dir(&path)? {
             return Ok(denied);
@@ -238,7 +238,7 @@ impl PluginFs {
             }
         };
 
-        if let Err(err) = file.write_all(content.as_bytes()) {
+        if let Err(err) = file.write_all(data) {
             if err.kind() == io::ErrorKind::PermissionDenied {
                 self.warn_once_write(&path);
                 return Ok(SafeWrite::PermissionDenied);
@@ -250,6 +250,11 @@ impl PluginFs {
         }
 
         Ok(SafeWrite::Written)
+    }
+
+    /// Дописывает строку в конец файла (без автоматического перевода строки).
+    pub fn append_str(&self, relative: impl AsRef<Path>, content: &str) -> Result<SafeWrite> {
+        self.append_bytes(relative, content.as_bytes())
     }
 
     /// Дописывает строку в конец файла с переводом строки `\n` (удобно для NDJSON-логов).
@@ -346,6 +351,38 @@ impl PluginFs {
             }
         }
         Ok(files)
+    }
+
+    /// Возвращает список подкаталогов внутри каталога `relative`.
+    pub fn list_dirs_in(&self, relative: impl AsRef<Path>) -> Result<Vec<PathBuf>> {
+        let dir = self.resolve(relative);
+        let entries = match fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                self.warn_once_read(&dir);
+                return Ok(Vec::new());
+            }
+            Err(source) => {
+                return Err(ExaError::Io {
+                    path: dir.display().to_string(),
+                    source,
+                });
+            }
+        };
+
+        let mut dirs = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|source| ExaError::Io {
+                path: dir.display().to_string(),
+                source,
+            })?;
+            let path = entry.path();
+            if path.is_dir() {
+                dirs.push(path);
+            }
+        }
+        Ok(dirs)
     }
 
     fn ensure_parent_dir(&self, path: &Path) -> Result<Option<SafeWrite>> {

@@ -14,6 +14,7 @@ use crate::i18n::{I18n, PlayerLocaleStore};
 use crate::log_store::BufferedNdjsonLog;
 use crate::name_cache::PlayerNameCache;
 use crate::perm::{PermBuilder, PermRegistry};
+use crate::spatial_journal::SpatialJournal;
 use crate::storage::{AutoSaveHandle, DirtyStore, ShardedPlayerStore};
 use crate::text::{ExaPrefix, ExaTheme, PrefixStyle};
 
@@ -371,6 +372,25 @@ impl<C> ExaApp<C> {
         }
         let l = Arc::clone(log);
         self.track_unload(move || l.flush_on_unload());
+    }
+
+    /// Привязывает `SpatialJournal`: запускает фоновый автосброс с бюджетом и гарантирует `flush_on_unload()` в `shutdown()`.
+    pub fn track_spatial_journal(
+        &self,
+        journal: &Arc<SpatialJournal>,
+        autoflush_ticks: Option<u64>,
+        max_records_per_tick: usize,
+    ) {
+        if let Some(t) = autoflush_ticks {
+            let ticks = t.max(1);
+            self.track_autosave(journal.start_autoflush_budget(
+                ticks,
+                ticks,
+                max_records_per_tick.max(1),
+            ));
+        }
+        let j = Arc::clone(journal);
+        self.track_unload(move || j.flush_on_unload());
     }
 
     /// Корректно завершает работу: останавливает все отслеживаемые задачи,

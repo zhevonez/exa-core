@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -212,12 +212,17 @@ where
 }
 
 /// Шардированное по-игроковое хранилище (`<folder>/<uuid>.json` или `.bin`).
+///
+/// Инвариант блокировок (строго без дедлоков): `io_lock` всегда берётся **до** `entries`.
+/// Горячие пути (`read_cached`, hit в `get_or_load` и `mutate_if`) не берут `io_lock`.
 #[derive(Debug)]
 pub struct ShardedPlayerStore<T> {
     fs: Arc<PluginFs>,
     folder: String,
     format: StorageFormat,
+    created_at: Instant,
     entries: RwLock<HashMap<ExaUuid, ShardedEntry<T>>>,
+    io_lock: Mutex<()>,
     flushing: AtomicBool,
     write_blocked: AtomicBool,
 }
@@ -227,7 +232,8 @@ struct ShardedEntry<T> {
     data: T,
     revision: u64,
     saved_revision: u64,
-    last_access: Instant,
+    /// Миллисекунды от `ShardedPlayerStore::created_at` (обновляется под `read()`-локом!).
+    last_access_ms: AtomicU64,
 }
 
 impl<T> ShardedPlayerStore<T>
@@ -244,18 +250,51 @@ where
             fs,
             folder: folder.into().trim_end_matches(['/', '\\']).to_owned(),
             format: format.into(),
+            created_at: Instant::now(),
             entries: RwLock::new(HashMap::new()),
+            io_lock: Mutex::new(()),
             flushing: AtomicBool::new(false),
             write_blocked: AtomicBool::new(false),
         })
     }
 
-    fn rel_path(&self, uuid: ExaUuid) -> String {
-        let ext = match self.format {
+    #[inline]
+    fn now_ms(&self) -> u64 {
+        self.created_at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
+    }
+
+    fn ext(&self) -> &'static str {
+        match self.format {
             StorageFormat::Binary => "bin",
             StorageFormat::JsonPretty | StorageFormat::JsonCompact => "json",
-        };
-        format!("{}/{uuid}.{ext}", self.folder)
+        }
+    }
+
+    fn rel_path(&self, uuid: ExaUuid) -> String {
+        format!("{}/{uuid}.{}", self.folder, self.ext())
+    }
+
+    #[must_use]
+    pub fn cached_len(&self) -> usize {
+        self.entries.read().unwrap_or_else(PoisonError::into_inner).len()
+    }
+
+    /// Возвращает список всех UUID, для которых на диске существует файл в `folder`.
+    pub fn list_persisted_uuids(&self) -> Result<Vec<ExaUuid>> {
+        let suffix = format!(".{}", self.ext());
+        let files = self.fs.list_files_in(&self.folder)?;
+        let mut out = Vec::with_capacity(files.len());
+        for path in files {
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if let Some(stem) = name.strip_suffix(&suffix)
+                && let Some(uuid) = ExaUuid::parse(stem)
+            {
+                out.push(uuid);
+            }
+        }
+        Ok(out)
     }
 
     pub fn get_or_load(&self, uuid: ExaUuid) -> Result<T> {
@@ -263,24 +302,31 @@ where
             return Ok(cached);
         }
 
+        let _io_guard = self.io_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(cached) = self.read_cached(uuid, Clone::clone) {
+            return Ok(cached);
+        }
+
         let rel = self.rel_path(uuid);
-        let data = load_encoded::<T>(&self.fs, &rel, self.format)?.unwrap_or_default();
+        let loaded = load_encoded::<T>(&self.fs, &rel, self.format)?.unwrap_or_default();
+        let now = self.now_ms();
 
         let mut map = self.entries.write().unwrap_or_else(PoisonError::into_inner);
         let entry = map.entry(uuid).or_insert_with(|| ShardedEntry {
-            data,
+            data: loaded,
             revision: 0,
             saved_revision: 0,
-            last_access: Instant::now(),
+            last_access_ms: AtomicU64::new(now),
         });
-        entry.last_access = Instant::now();
+        entry.last_access_ms.store(now, Ordering::Relaxed);
         Ok(entry.data.clone())
     }
 
+    /// Читает кэшированную запись строго под `read()`-локом (без эксклюзивного `write()`-лока).
     pub fn read_cached<R>(&self, uuid: ExaUuid, f: impl FnOnce(&T) -> R) -> Option<R> {
-        let mut map = self.entries.write().unwrap_or_else(PoisonError::into_inner);
-        let entry = map.get_mut(&uuid)?;
-        entry.last_access = Instant::now();
+        let map = self.entries.read().unwrap_or_else(PoisonError::into_inner);
+        let entry = map.get(&uuid)?;
+        entry.last_access_ms.store(self.now_ms(), Ordering::Relaxed);
         Some(f(&entry.data))
     }
 
@@ -288,23 +334,48 @@ where
         self.mutate_if(uuid, |data| (f(data), true))
     }
 
+    /// Атомарно мутирует запись игрока (при отсутствии в RAM загружает с диска под `io_lock`
+    /// и применяет мутацию в той же критической секции, исключая гонку затирания с `unload_player`/`evict_idle`).
     pub fn mutate_if<R>(&self, uuid: ExaUuid, f: impl FnOnce(&mut T) -> (R, bool)) -> Result<R> {
+        // Быстрый путь: запись уже в памяти — 1 write-лок без io_lock и без дискового I/O.
         {
-            let map = self.entries.read().unwrap_or_else(PoisonError::into_inner);
-            if !map.contains_key(&uuid) {
-                drop(map);
-                let _ = self.get_or_load(uuid)?;
+            let mut map = self.entries.write().unwrap_or_else(PoisonError::into_inner);
+            if let Some(entry) = map.get_mut(&uuid) {
+                entry.last_access_ms.store(self.now_ms(), Ordering::Relaxed);
+                let (res, changed) = f(&mut entry.data);
+                if changed {
+                    entry.revision = entry.revision.wrapping_add(1);
+                }
+                return Ok(res);
             }
         }
 
+        // Холодный путь: сериализуем загрузку относительно unload_player/evict_idle через io_lock.
+        let _io_guard = self.io_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        {
+            let mut map = self.entries.write().unwrap_or_else(PoisonError::into_inner);
+            if let Some(entry) = map.get_mut(&uuid) {
+                entry.last_access_ms.store(self.now_ms(), Ordering::Relaxed);
+                let (res, changed) = f(&mut entry.data);
+                if changed {
+                    entry.revision = entry.revision.wrapping_add(1);
+                }
+                return Ok(res);
+            }
+        }
+
+        let rel = self.rel_path(uuid);
+        let loaded = load_encoded::<T>(&self.fs, &rel, self.format)?.unwrap_or_default();
+        let now = self.now_ms();
+
         let mut map = self.entries.write().unwrap_or_else(PoisonError::into_inner);
         let entry = map.entry(uuid).or_insert_with(|| ShardedEntry {
-            data: T::default(),
+            data: loaded,
             revision: 0,
             saved_revision: 0,
-            last_access: Instant::now(),
+            last_access_ms: AtomicU64::new(now),
         });
-        entry.last_access = Instant::now();
+        entry.last_access_ms.store(now, Ordering::Relaxed);
         let (res, changed) = f(&mut entry.data);
         if changed {
             entry.revision = entry.revision.wrapping_add(1);
@@ -312,68 +383,103 @@ where
         Ok(res)
     }
 
-    pub fn flush_dirty(&self) -> Result<usize> {
-        if self.flushing.swap(true, Ordering::AcqRel) {
-            return Ok(0);
-        }
-        let _reset = ResetBoolOnDrop(&self.flushing);
-
-        let dirty_snapshots: Vec<(ExaUuid, u64, Vec<u8>)> = {
-            let map = self.entries.read().unwrap_or_else(PoisonError::into_inner);
-            let mut out = Vec::new();
-            for (&uuid, entry) in map.iter() {
-                if entry.revision != entry.saved_revision {
-                    let rel = self.rel_path(uuid);
-                    let bytes = serialize_encoded(&entry.data, self.format, &rel)?;
-                    out.push((uuid, entry.revision, bytes));
-                }
-            }
-            out
-        };
-
-        let mut saved_count = 0usize;
-        for (uuid, snap_rev, bytes) in dirty_snapshots {
-            let rel = self.rel_path(uuid);
-            match self.fs.write_bytes_atomic(&rel, &bytes)? {
-                SafeWrite::Written => {
-                    self.write_blocked.store(false, Ordering::Relaxed);
-                    let mut map = self.entries.write().unwrap_or_else(PoisonError::into_inner);
-                    if let Some(entry) = map.get_mut(&uuid) {
-                        entry.saved_revision = snap_rev;
-                    }
-                    saved_count += 1;
-                }
-                SafeWrite::PermissionDenied => {
-                    self.write_blocked.store(true, Ordering::Relaxed);
-                    break;
-                }
-            }
-        }
-        Ok(saved_count)
+    /// Немедленно сбрасывает на диск одного конкретного игрока (если у него есть несохранённые изменения).
+    /// Удобно для атомарного коммита переводов в связке с `AtomicTransferWal`.
+    pub fn flush_player(&self, uuid: ExaUuid) -> Result<bool> {
+        let _io_guard = self.io_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        self.flush_player_locked(uuid)
     }
 
-    pub fn unload_player(&self, uuid: ExaUuid) -> Result<()> {
+    fn flush_player_locked(&self, uuid: ExaUuid) -> Result<bool> {
+        let rel = self.rel_path(uuid);
         let snapshot = {
             let map = self.entries.read().unwrap_or_else(PoisonError::into_inner);
             match map.get(&uuid) {
                 Some(entry) if entry.revision != entry.saved_revision => {
-                    let rel = self.rel_path(uuid);
                     Some((entry.revision, serialize_encoded(&entry.data, self.format, &rel)?))
                 }
                 _ => None,
             }
         };
 
+        let Some((snap_rev, bytes)) = snapshot else {
+            return Ok(false);
+        };
+
+        match self.fs.write_bytes_atomic(&rel, &bytes)? {
+            SafeWrite::Written => {
+                self.write_blocked.store(false, Ordering::Relaxed);
+                let mut map = self.entries.write().unwrap_or_else(PoisonError::into_inner);
+                if let Some(entry) = map.get_mut(&uuid) {
+                    entry.saved_revision = snap_rev;
+                }
+                Ok(true)
+            }
+            SafeWrite::PermissionDenied => {
+                self.write_blocked.store(true, Ordering::Relaxed);
+                Ok(false)
+            }
+        }
+    }
+
+    pub fn flush_dirty(&self) -> Result<usize> {
+        self.flush_dirty_budget(usize::MAX)
+    }
+
+    /// Сбрасывает не более `max_files` грязных файлов за один вызов (защита от лаг-спайков на тике).
+    pub fn flush_dirty_budget(&self, max_files: usize) -> Result<usize> {
+        if max_files == 0 || self.flushing.swap(true, Ordering::AcqRel) {
+            return Ok(0);
+        }
+        let _reset = ResetBoolOnDrop(&self.flushing);
+
+        let dirty_uuids: Vec<ExaUuid> = {
+            let map = self.entries.read().unwrap_or_else(PoisonError::into_inner);
+            map.iter()
+                .filter(|(_, e)| e.revision != e.saved_revision)
+                .take(max_files)
+                .map(|(&uuid, _)| uuid)
+                .collect()
+        };
+
+        let mut saved_count = 0usize;
+        for uuid in dirty_uuids {
+            let _io_guard = self.io_lock.lock().unwrap_or_else(PoisonError::into_inner);
+            if self.flush_player_locked(uuid)? {
+                saved_count += 1;
+            } else if self.write_blocked.load(Ordering::Relaxed) {
+                break;
+            }
+        }
+        Ok(saved_count)
+    }
+
+    pub fn unload_player(&self, uuid: ExaUuid) -> Result<()> {
+        let _io_guard = self.io_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let rel = self.rel_path(uuid);
+
+        let snapshot = {
+            let map = self.entries.read().unwrap_or_else(PoisonError::into_inner);
+            match map.get(&uuid) {
+                Some(entry) if entry.revision != entry.saved_revision => {
+                    Some((entry.revision, serialize_encoded(&entry.data, self.format, &rel)?))
+                }
+                Some(_) => None,
+                None => return Ok(()),
+            }
+        };
+
         if let Some((snap_rev, bytes)) = snapshot {
-            let rel = self.rel_path(uuid);
             match self.fs.write_bytes_atomic(&rel, &bytes)? {
                 SafeWrite::Written => {
                     self.write_blocked.store(false, Ordering::Relaxed);
                     let mut map = self.entries.write().unwrap_or_else(PoisonError::into_inner);
-                    if let Some(entry) = map.get_mut(&uuid)
-                        && entry.revision == snap_rev
-                    {
-                        map.remove(&uuid);
+                    if let Some(entry) = map.get_mut(&uuid) {
+                        if entry.revision == snap_rev {
+                            map.remove(&uuid);
+                        } else {
+                            entry.saved_revision = snap_rev;
+                        }
                     }
                 }
                 SafeWrite::PermissionDenied => {
@@ -383,26 +489,45 @@ where
             }
         } else {
             let mut map = self.entries.write().unwrap_or_else(PoisonError::into_inner);
-            map.remove(&uuid);
+            if let Some(entry) = map.get(&uuid)
+                && entry.revision == entry.saved_revision
+            {
+                map.remove(&uuid);
+            }
         }
         Ok(())
     }
 
     pub fn evict_idle(&self, max_idle: Duration) -> Result<usize> {
-        let now = Instant::now();
+        let now_ms = self.now_ms();
+        let max_idle_ms = max_idle.as_millis().min(u128::from(u64::MAX)) as u64;
         let stale_uuids: Vec<ExaUuid> = {
             let map = self.entries.read().unwrap_or_else(PoisonError::into_inner);
             map.iter()
-                .filter(|(_, e)| now.saturating_duration_since(e.last_access) >= max_idle)
+                .filter(|(_, e)| {
+                    now_ms.saturating_sub(e.last_access_ms.load(Ordering::Relaxed)) >= max_idle_ms
+                })
                 .map(|(&uuid, _)| uuid)
                 .collect()
         };
 
-        let count = stale_uuids.len();
+        let mut evicted = 0usize;
         for uuid in stale_uuids {
-            self.unload_player(uuid)?;
+            // Перепроверяем время доступа перед выгрузкой (могли успеть обратиться).
+            let still_stale = {
+                let map = self.entries.read().unwrap_or_else(PoisonError::into_inner);
+                map.get(&uuid).is_some_and(|e| {
+                    self.now_ms()
+                        .saturating_sub(e.last_access_ms.load(Ordering::Relaxed))
+                        >= max_idle_ms
+                })
+            };
+            if still_stale {
+                self.unload_player(uuid)?;
+                evicted += 1;
+            }
         }
-        Ok(count)
+        Ok(evicted)
     }
 
     pub fn flush_on_unload(&self) {
@@ -422,6 +547,18 @@ where
         delay_ticks: u64,
         period_ticks: u64,
     ) -> AutoSaveHandle {
+        self.start_autosave_with_options(delay_ticks, period_ticks, usize::MAX, None)
+    }
+
+    /// Запускает автосохранение с опциональным бюджетом файлов на тик и авто-выгрузкой неактивных записей.
+    #[must_use]
+    pub fn start_autosave_with_options(
+        self: &Arc<Self>,
+        delay_ticks: u64,
+        period_ticks: u64,
+        max_files_per_tick: usize,
+        max_idle_evict: Option<Duration>,
+    ) -> AutoSaveHandle {
         let weak: Weak<Self> = Arc::downgrade(self);
         let plugin_name = self.fs.plugin_name();
         let folder = self.folder.clone();
@@ -432,14 +569,25 @@ where
             async move {
                 if let Some(store) = weak.upgrade()
                     && !store.write_blocked.load(Ordering::Relaxed)
-                    && let Err(err) = store.flush_dirty()
                 {
-                    tracing::error!(
-                        plugin = plugin_name,
-                        folder = %folder,
-                        error = %err,
-                        "sharded autosave flush failed"
-                    );
+                    if let Err(err) = store.flush_dirty_budget(max_files_per_tick) {
+                        tracing::error!(
+                            plugin = plugin_name,
+                            folder = %folder,
+                            error = %err,
+                            "sharded autosave flush failed"
+                        );
+                    }
+                    if let Some(max_idle) = max_idle_evict
+                        && let Err(err) = store.evict_idle(max_idle)
+                    {
+                        tracing::error!(
+                            plugin = plugin_name,
+                            folder = %folder,
+                            error = %err,
+                            "sharded autosave evict_idle failed"
+                        );
+                    }
                 }
             }
         });
@@ -732,6 +880,43 @@ mod tests {
         assert!(store.read_cached(p1, |w| w.coins).is_none());
 
         assert_eq!(store.get_or_load(p1).ok(), Some(PlayerWallet { coins: 777, tag: String::new() }));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sharded_store_flush_player_budget_and_cold_mutate() {
+        let dir = std::env::temp_dir().join(format!("exa_core_shard_v5_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let fs = Arc::new(PluginFs::new("Test", dir.clone()));
+
+        let p1 = ExaUuid(0xAAAA);
+        let p2 = ExaUuid(0xBBBB);
+        let store = ShardedPlayerStore::<PlayerWallet>::load(
+            Arc::clone(&fs),
+            "wallets",
+            StorageFormat::Binary,
+        );
+
+        assert!(store.mutate(p1, |w| w.coins = 500).is_ok());
+        assert!(store.mutate(p2, |w| w.coins = 900).is_ok());
+        assert_eq!(store.flush_player(p1).ok(), Some(true));
+        assert_eq!(store.flush_player(p1).ok(), Some(false));
+        assert_eq!(store.flush_dirty_budget(1).ok(), Some(1));
+
+        // Выгружаем p1 и мутируем на холодном пути — данные не должны затереться T::default()
+        assert!(store.unload_player(p1).is_ok());
+        assert_eq!(
+            store.mutate_if(p1, |w| {
+                w.coins += 250;
+                (w.coins, true)
+            }).ok(),
+            Some(750)
+        );
+        assert_eq!(store.read_cached(p1, |w| w.coins), Some(750));
+
+        let mut listed = store.list_persisted_uuids().unwrap_or_default();
+        listed.sort();
+        assert_eq!(listed, vec![p1, p2]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

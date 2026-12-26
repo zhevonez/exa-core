@@ -636,8 +636,41 @@ impl ChatPaginator {
             out.push(legacy(line));
         }
 
+        let footer = self.build_footer(page, total_pages);
+        out.push(footer);
+        out
+    }
+
+    /// Рендерит страницу произвольных элементов через ленивый билдер `TextComponent`
+    /// (вызывается только для строк текущей страницы, не требует `TextComponent: Clone`).
+    #[must_use]
+    pub fn render_mapped<T>(
+        &self,
+        header_legacy: Option<&str>,
+        items: &[T],
+        page_1_based: usize,
+        mut render_item: impl FnMut(&T) -> TextComponent,
+    ) -> Vec<TextComponent> {
+        let (range, page, total_pages) = self.page_bounds(items.len(), page_1_based);
+        let mut out = Vec::with_capacity(range.len() + 2);
+
+        if let Some(hdr) = header_legacy {
+            out.push(legacy(hdr));
+        }
+
+        for item in &items[range] {
+            out.push(render_item(item));
+        }
+
+        out.push(self.build_footer(page, total_pages));
+        out
+    }
+
+    fn build_footer(&self, page: usize, total_pages: usize) -> TextComponent {
         let prev_comp = if page > 1 {
-            let cmd = self.command_template.replace("{page}", &(page - 1).to_string());
+            let cmd = self
+                .command_template
+                .replace("{page}", &(page - 1).to_string());
             clickable_command(&self.prev_label, &cmd, false, self.prev_hover.as_deref())
         } else {
             legacy(&format!("&8{}", ExaIcons::PREV))
@@ -650,15 +683,15 @@ impl ChatPaginator {
         let mid_comp = legacy(&mid_txt);
 
         let next_comp = if page < total_pages {
-            let cmd = self.command_template.replace("{page}", &(page + 1).to_string());
+            let cmd = self
+                .command_template
+                .replace("{page}", &(page + 1).to_string());
             clickable_command(&self.next_label, &cmd, false, self.next_hover.as_deref())
         } else {
             legacy(&format!("&8{}", ExaIcons::NEXT))
         };
 
-        let footer = prev_comp.add_child(mid_comp).add_child(next_comp);
-        out.push(footer);
-        out
+        prev_comp.add_child(mid_comp).add_child(next_comp)
     }
 
     pub fn send_player(
@@ -673,6 +706,19 @@ impl ChatPaginator {
         }
     }
 
+    pub fn send_player_mapped<T>(
+        &self,
+        player: &Player,
+        header_legacy: Option<&str>,
+        items: &[T],
+        page_1_based: usize,
+        render_item: impl FnMut(&T) -> TextComponent,
+    ) {
+        for comp in self.render_mapped(header_legacy, items, page_1_based, render_item) {
+            player.send_system_message(comp, false);
+        }
+    }
+
     pub fn send_sender(
         &self,
         sender: &CommandSender,
@@ -681,6 +727,19 @@ impl ChatPaginator {
         page_1_based: usize,
     ) {
         for comp in self.render_components(header_legacy, items_legacy, page_1_based) {
+            sender.send_message(comp);
+        }
+    }
+
+    pub fn send_sender_mapped<T>(
+        &self,
+        sender: &CommandSender,
+        header_legacy: Option<&str>,
+        items: &[T],
+        page_1_based: usize,
+        render_item: impl FnMut(&T) -> TextComponent,
+    ) {
+        for comp in self.render_mapped(header_legacy, items, page_1_based, render_item) {
             sender.send_message(comp);
         }
     }

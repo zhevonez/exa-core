@@ -52,6 +52,16 @@ impl ExaUuid {
     }
 
     #[must_use]
+    pub const fn to_bytes(self) -> [u8; 16] {
+        self.0.to_be_bytes()
+    }
+
+    #[must_use]
+    pub const fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self(u128::from_be_bytes(bytes))
+    }
+
+    #[must_use]
     pub const fn is_nil(self) -> bool {
         self.0 == 0
     }
@@ -123,6 +133,18 @@ impl From<ExaUuid> for u128 {
     }
 }
 
+impl From<[u8; 16]> for ExaUuid {
+    fn from(bytes: [u8; 16]) -> Self {
+        Self::from_bytes(bytes)
+    }
+}
+
+impl From<ExaUuid> for [u8; 16] {
+    fn from(value: ExaUuid) -> Self {
+        value.to_bytes()
+    }
+}
+
 impl fmt::Display for ExaUuid {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let high = self.high();
@@ -143,6 +165,7 @@ impl fmt::Display for ExaUuid {
     feature = "config",
     feature = "storage",
     feature = "spatial",
+    feature = "pdc",
     feature = "i18n",
     feature = "nbt",
     feature = "ipc",
@@ -151,7 +174,11 @@ impl fmt::Display for ExaUuid {
 ))]
 impl serde::Serialize for ExaUuid {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(self)
+        if serializer.is_human_readable() {
+            serializer.collect_str(self)
+        } else {
+            self.to_bytes().serialize(serializer)
+        }
     }
 }
 
@@ -159,6 +186,7 @@ impl serde::Serialize for ExaUuid {
     feature = "config",
     feature = "storage",
     feature = "spatial",
+    feature = "pdc",
     feature = "i18n",
     feature = "nbt",
     feature = "ipc",
@@ -167,21 +195,26 @@ impl serde::Serialize for ExaUuid {
 ))]
 impl<'de> serde::Deserialize<'de> for ExaUuid {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct UuidVisitor;
+        if deserializer.is_human_readable() {
+            struct UuidVisitor;
 
-        impl serde::de::Visitor<'_> for UuidVisitor {
-            type Value = ExaUuid;
+            impl serde::de::Visitor<'_> for UuidVisitor {
+                type Value = ExaUuid;
 
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a valid UUID string")
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a valid UUID string")
+                }
+
+                fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                    ExaUuid::parse(v).ok_or_else(|| E::custom("invalid UUID format"))
+                }
             }
 
-            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                ExaUuid::parse(v).ok_or_else(|| E::custom("invalid UUID format"))
-            }
+            deserializer.deserialize_str(UuidVisitor)
+        } else {
+            let bytes = <[u8; 16]>::deserialize(deserializer)?;
+            Ok(Self::from_bytes(bytes))
         }
-
-        deserializer.deserialize_str(UuidVisitor)
     }
 }
 
@@ -197,9 +230,26 @@ mod tests {
         if let Some(uuid) = id {
             assert_eq!(uuid.to_string(), s);
             assert_eq!(ExaUuid::parse("00112233445566778899AABBCCDDEEFF"), Some(uuid));
+            assert_eq!(ExaUuid::from_bytes(uuid.to_bytes()), uuid);
             let wit = uuid.to_wit();
             assert_eq!(ExaUuid::from_wit(wit), uuid);
         }
         assert_eq!(ExaUuid::parse("invalid"), None);
+    }
+
+    #[cfg(feature = "storage")]
+    #[test]
+    fn binary_serde_writes_exact_16_bytes() {
+        let uuid = ExaUuid::parse("00112233-4455-6677-8899-aabbccddeeff").unwrap();
+        let bin = postcard::to_allocvec(&uuid).unwrap();
+        assert_eq!(bin.len(), 16);
+        assert_eq!(bin.as_slice(), &uuid.to_bytes());
+        let decoded: ExaUuid = postcard::from_bytes(&bin).unwrap();
+        assert_eq!(decoded, uuid);
+
+        let json = serde_json::to_string(&uuid).unwrap();
+        assert_eq!(json, "\"00112233-4455-6677-8899-aabbccddeeff\"");
+        let decoded_json: ExaUuid = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded_json, uuid);
     }
 }

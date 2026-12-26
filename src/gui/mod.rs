@@ -407,6 +407,8 @@ pub enum ClickOutcome {
     Cancel,
     Allow,
     CancelAndRefresh,
+    /// Разрешает клик на хосте и планирует `refresh()` на следующий тик (`delay = 1`),
+    /// чтобы хост успел применить мутацию инвентаря до перерисовки.
     AllowAndRefresh,
     CancelAndPatch(Vec<(u32, GuiSlot)>),
     Reopen(AnyGuiScreen),
@@ -784,16 +786,42 @@ impl GuiManager {
     }
 
     pub async fn refresh(&self, server: &Server, player_uuid: ExaUuid) -> bool {
+        self.refresh_inner(server, player_uuid, None).await
+    }
+
+    /// Обновляет GUI только если текущая сессия игрока всё ещё имеет `expected_session_id`
+    /// и не находится в состоянии перехода (используется отложенным `AllowAndRefresh`).
+    pub async fn refresh_if_session(
+        &self,
+        server: &Server,
+        player_uuid: ExaUuid,
+        expected_session_id: u64,
+    ) -> bool {
+        self.refresh_inner(server, player_uuid, Some(expected_session_id))
+            .await
+    }
+
+    async fn refresh_inner(
+        &self,
+        server: &Server,
+        player_uuid: ExaUuid,
+        expected_session_id: Option<u64>,
+    ) -> bool {
         let snapshot = {
             let map = self.sessions.read().unwrap_or_else(PoisonError::into_inner);
-            map.get(&player_uuid).map(|s| {
-                (
+            map.get(&player_uuid).and_then(|s| {
+                if let Some(expected) = expected_session_id
+                    && (s.session_id != expected || s.is_transitioning)
+                {
+                    return None;
+                }
+                Some((
                     s.session_id,
                     s.player_name.clone(),
                     Arc::clone(&s.screen),
                     Arc::clone(&s.inventory),
                     Arc::clone(&s.slot_cache),
-                )
+                ))
             })
         };
 
@@ -1300,15 +1328,23 @@ impl EventHandler<InventoryClickEvent> for ClickHandler {
 
         match outcome {
             ClickOutcome::Cancel | ClickOutcome::Allow => {}
-            ClickOutcome::CancelAndRefresh | ClickOutcome::AllowAndRefresh => {
+            ClickOutcome::CancelAndRefresh => {
                 let _ = self.0.refresh(&server, player_uuid).await;
+            }
+            ClickOutcome::AllowAndRefresh => {
+                let weak = Arc::downgrade(&self.0);
+                let _ = scheduler::schedule_delayed_task(1, move |srv| async move {
+                    if let Some(mgr) = weak.upgrade() {
+                        let _ = mgr.refresh_if_session(&srv, player_uuid, session_id).await;
+                    }
+                });
             }
             ClickOutcome::CancelAndPatch(patches) => {
                 apply_slots_to_inventory(&inventory, patches, &slot_cache, false).await;
             }
             ClickOutcome::Reopen(next_screen) => {
                 drop(busy_guard);
-                if let Some(player) = server.get_player_by_name(&player_name) {
+                if let Some(player) = server.get_player_by_uuid(player_uuid.to_wit()) {
                     self.0.open_erased(&server, &player, next_screen.0).await;
                 }
             }

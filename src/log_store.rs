@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::io::{Read, Seek, SeekFrom};
 use std::marker::PhantomData;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use pumpkin_plugin_api::scheduler;
@@ -8,7 +9,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::error::{ExaError, Result};
-use crate::fs_safe::{PluginFs, SafeWrite};
+use crate::fs_safe::PluginFs;
 use crate::storage::AutoSaveHandle;
 use crate::time_fmt::{format_utc_date, unix_timestamp_secs};
 
@@ -37,16 +38,21 @@ pub enum LogRotation {
     },
 }
 
-/// Буферизованный высоконагруженный NDJSON-логгер (`ExaLog`).
+/// Буферизованный высоконагруженный NDJSON-логгер.
 ///
-/// Копит записи в памяти, сбрасывает пачкой при достижении `max_buffer` или по таймеру
-/// `scheduler`, поддерживает ротацию по дате/размеру и потоковый поиск с конца файла.
+/// `push()` / `push_batch()` **никогда не выполняют синхронный дисковый I/O** — только кладут
+/// записи в `VecDeque` в памяти. Сброс на диск выполняется исключительно фоновым тикером
+/// [`Self::start_autoflush`] либо явным вызовом [`Self::flush`] / [`Self::flush_budget`].
+///
+/// Инвариант блокировок: `io_lock` всегда берётся **до** `buffer`.
 #[derive(Debug)]
 pub struct BufferedNdjsonLog<T> {
     fs: Arc<PluginFs>,
     rotation: LogRotation,
     max_buffer: usize,
-    buffer: Mutex<Vec<T>>,
+    buffer: Mutex<VecDeque<T>>,
+    flush_recommended: AtomicBool,
+    overflow_warned: AtomicBool,
     io_lock: Mutex<()>,
     _marker: PhantomData<fn() -> T>,
 }
@@ -57,11 +63,14 @@ where
 {
     #[must_use]
     pub fn new(fs: Arc<PluginFs>, rotation: LogRotation, max_buffer: usize) -> Arc<Self> {
+        let max_buffer = max_buffer.max(1);
         Arc::new(Self {
             fs,
             rotation,
-            max_buffer: max_buffer.max(1),
-            buffer: Mutex::new(Vec::with_capacity(max_buffer.min(1024))),
+            max_buffer,
+            buffer: Mutex::new(VecDeque::with_capacity(max_buffer.min(1024))),
+            flush_recommended: AtomicBool::new(false),
+            overflow_warned: AtomicBool::new(false),
             io_lock: Mutex::new(()),
             _marker: PhantomData,
         })
@@ -72,54 +81,86 @@ where
         self.buffer.lock().unwrap_or_else(PoisonError::into_inner).len()
     }
 
-    /// Добавляет запись в буфер. Если буфер достиг `max_buffer`, немедленно сбрасывает пачку на диск.
-    pub fn push(&self, record: T) -> Result<()> {
-        let to_flush = {
-            let mut guard = self.buffer.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.push(record);
-            if guard.len() >= self.max_buffer {
-                Some(std::mem::take(&mut *guard))
-            } else {
-                None
-            }
-        };
-
-        if let Some(batch) = to_flush {
-            self.write_batch(&batch)?;
-        }
-        Ok(())
+    /// Возвращает `true`, если буфер достиг порога `max_buffer` и ожидает фонового сброса.
+    #[must_use]
+    pub fn is_flush_recommended(&self) -> bool {
+        self.flush_recommended.load(Ordering::Relaxed)
     }
 
-    /// Добавляет сразу несколько записей.
-    pub fn push_batch(&self, records: impl IntoIterator<Item = T>) -> Result<()> {
-        let to_flush = {
+    /// Добавляет запись в буфер в памяти (O(1), без дискового I/O).
+    pub fn push(&self, record: T) {
+        let len = {
+            let mut guard = self.buffer.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.push_back(record);
+            guard.len()
+        };
+        self.check_watermarks(len);
+    }
+
+    /// Добавляет сразу несколько записей в буфер в памяти (без дискового I/O).
+    pub fn push_batch(&self, records: impl IntoIterator<Item = T>) {
+        let len = {
             let mut guard = self.buffer.lock().unwrap_or_else(PoisonError::into_inner);
             guard.extend(records);
-            if guard.len() >= self.max_buffer {
-                Some(std::mem::take(&mut *guard))
-            } else {
-                None
-            }
+            guard.len()
         };
+        self.check_watermarks(len);
+    }
 
-        if let Some(batch) = to_flush {
-            self.write_batch(&batch)?;
+    fn check_watermarks(&self, len: usize) {
+        if len >= self.max_buffer {
+            self.flush_recommended.store(true, Ordering::Relaxed);
+            if len >= self.max_buffer.saturating_mul(4)
+                && !self.overflow_warned.swap(true, Ordering::Relaxed)
+            {
+                tracing::warn!(
+                    plugin = self.fs.plugin_name(),
+                    buffered = len,
+                    max_buffer = self.max_buffer,
+                    "BufferedNdjsonLog exceeded 4x max_buffer; ensure start_autoflush() or periodic flush() is active"
+                );
+            }
         }
-        Ok(())
     }
 
     /// Принудительно сбрасывает весь накопленный буфер на диск. Возвращает число записанных строк.
     pub fn flush(&self) -> Result<usize> {
-        let batch = {
+        self.flush_budget(usize::MAX)
+    }
+
+    /// Сбрасывает не более `max_records` старейших записей из буфера на диск (ограничение нагрузки на тик).
+    pub fn flush_budget(&self, max_records: usize) -> Result<usize> {
+        if max_records == 0 {
+            return Ok(0);
+        }
+
+        let _io_guard = self.io_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let batch: Vec<T> = {
             let mut guard = self.buffer.lock().unwrap_or_else(PoisonError::into_inner);
             if guard.is_empty() {
+                self.flush_recommended.store(false, Ordering::Relaxed);
+                self.overflow_warned.store(false, Ordering::Relaxed);
                 return Ok(0);
             }
-            std::mem::take(&mut *guard)
+            let take = guard.len().min(max_records);
+            let out: Vec<T> = guard.drain(..take).collect();
+            if guard.len() < self.max_buffer {
+                self.flush_recommended.store(false, Ordering::Relaxed);
+                self.overflow_warned.store(false, Ordering::Relaxed);
+            }
+            out
         };
 
         let count = batch.len();
-        self.write_batch(&batch)?;
+        if let Err(err) = self.write_batch_locked(&batch) {
+            // Возвращаем незаписанные записи в начало очереди, чтобы не терять данные при временном сбое I/O.
+            let mut guard = self.buffer.lock().unwrap_or_else(PoisonError::into_inner);
+            for item in batch.into_iter().rev() {
+                guard.push_front(item);
+            }
+            self.flush_recommended.store(true, Ordering::Relaxed);
+            return Err(err);
+        }
         Ok(count)
     }
 
@@ -141,6 +182,17 @@ where
         delay_ticks: u64,
         period_ticks: u64,
     ) -> AutoSaveHandle {
+        self.start_autoflush_budget(delay_ticks, period_ticks, usize::MAX)
+    }
+
+    /// Запускает периодический сброс с ограничением `max_records_per_tick` за один тик.
+    #[must_use]
+    pub fn start_autoflush_budget(
+        self: &Arc<Self>,
+        delay_ticks: u64,
+        period_ticks: u64,
+        max_records_per_tick: usize,
+    ) -> AutoSaveHandle {
         let weak: Weak<Self> = Arc::downgrade(self);
         let plugin_name = self.fs.plugin_name();
 
@@ -148,7 +200,7 @@ where
             let weak = weak.clone();
             async move {
                 if let Some(log) = weak.upgrade()
-                    && let Err(err) = log.flush()
+                    && let Err(err) = log.flush_budget(max_records_per_tick)
                 {
                     tracing::error!(
                         plugin = plugin_name,
@@ -202,7 +254,7 @@ where
         Ok(out)
     }
 
-    fn write_batch(&self, batch: &[T]) -> Result<()> {
+    fn write_batch_locked(&self, batch: &[T]) -> Result<()> {
         if batch.is_empty() {
             return Ok(());
         }
@@ -218,7 +270,6 @@ where
             buf.push('\n');
         }
 
-        let _io_guard = self.io_lock.lock().unwrap_or_else(PoisonError::into_inner);
         self.maybe_rotate(&target_rel, buf.len() as u64)?;
         let _ = self.fs.append_str(&target_rel, &buf)?;
         Ok(())
@@ -362,6 +413,10 @@ where
         let mut out = Vec::with_capacity(limit.min(256));
         let mut skipped = 0usize;
 
+        // Берём io_lock ДО чтения buffer (строгий порядок io_lock -> buffer),
+        // чтобы параллельный flush() не смог породить дубли или пропуск записей.
+        let _io_guard = self.io_lock.lock().unwrap_or_else(PoisonError::into_inner);
+
         {
             let guard = self.buffer.lock().unwrap_or_else(PoisonError::into_inner);
             for item in guard.iter().rev() {
@@ -379,7 +434,6 @@ where
         }
 
         let min_date = format_utc_date(min_unix_secs.saturating_sub(86_400));
-        let _io_guard = self.io_lock.lock().unwrap_or_else(PoisonError::into_inner);
         let files = self.collect_files_newest_first(Some(&min_date))?;
 
         for rel in files {
@@ -469,6 +523,7 @@ pub(crate) fn read_file_reverse_filtered<T: DeserializeOwned>(
     let mut pos = file_len;
     let mut carry: Vec<u8> = Vec::new();
     let mut chunk_buf: Vec<u8> = Vec::with_capacity(step);
+    let mut combined: Vec<u8> = Vec::with_capacity(step + 256);
 
     while pos > 0 && out.len() < limit {
         let read_len = pos.min(step as u64) as usize;
@@ -486,7 +541,7 @@ pub(crate) fn read_file_reverse_filtered<T: DeserializeOwned>(
                 source,
             })?;
 
-        let mut combined = Vec::with_capacity(read_len + carry.len());
+        combined.clear();
         combined.extend_from_slice(&chunk_buf);
         combined.extend_from_slice(&carry);
         carry.clear();
@@ -536,7 +591,6 @@ pub(crate) fn read_file_reverse_filtered<T: DeserializeOwned>(
         }
     }
 
-    let _ = SafeWrite::Written;
     Ok(())
 }
 
@@ -677,17 +731,21 @@ mod tests {
         );
 
         for i in 1..=7 {
-            assert!(
-                log.push(LogRec {
-                    id: i,
-                    tag: "break".into()
-                })
-                .is_ok()
-            );
+            log.push(LogRec {
+                id: i,
+                tag: "break".into(),
+            });
         }
-        assert_eq!(log.buffered_len(), 1); // 3 + 3 сбросились, 1 в буфере
-        assert!(log.flush().is_ok());
+        // push() никогда не делает синхронный I/O: все 7 записей остаются в буфере до явного flush.
+        assert_eq!(log.buffered_len(), 7);
+        assert!(log.is_flush_recommended());
+        assert!(!fs.exists("events.ndjson"));
+
+        assert_eq!(log.flush_budget(3).ok(), Some(3));
+        assert_eq!(log.buffered_len(), 4);
+        assert_eq!(log.flush().ok(), Some(4));
         assert_eq!(log.buffered_len(), 0);
+        assert!(!log.is_flush_recommended());
 
         let latest = log.query_filtered(0, 4, |_| true).unwrap_or_default();
         assert_eq!(latest.iter().map(|r| r.id).collect::<Vec<_>>(), vec![7, 6, 5, 4]);
@@ -719,7 +777,7 @@ mod tests {
             },
             10,
         );
-        assert!(log.push(LogRec { id: 3, tag: "mem".into() }).is_ok());
+        log.push(LogRec { id: 3, tag: "mem".into() });
 
         // 2026-12-14 00:00:00 UTC ~= 1_797_206_400; отсекает 2020-01-01 и читает буфер без flush
         let res = log.query_since(1_797_206_400, 0, 10, |_| true).unwrap_or_default();

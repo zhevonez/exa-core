@@ -119,6 +119,17 @@ pub fn format_utc_date(unix_secs: u64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
+/// Форматирует Unix-секунды в полную UTC-метку `"YYYY-MM-DD HH:MM:SS UTC"`.
+#[must_use]
+pub fn format_utc_datetime(unix_secs: u64) -> String {
+    let (y, m, d) = utc_date_ymd(unix_secs);
+    let secs_of_day = unix_secs % 86_400;
+    let hh = secs_of_day / 3_600;
+    let mm = (secs_of_day % 3_600) / 60;
+    let ss = secs_of_day % 60;
+    format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02} UTC")
+}
+
 /// Возвращает компактную разницу между двумя Unix-таймстампами (`"0s"`, `"45s"`, `"2h 15m"`),
 /// удобную для подстановки в локализованные шаблоны `{time}`.
 #[must_use]
@@ -195,5 +206,9 @@ mod tests {
         assert_eq!(format_time_ago(100, 145), "45s ago");
         assert_eq!(format_utc_date(0), "1970-01-01");
         assert_eq!(format_utc_date(1_709_164_800), "2024-02-29");
+        assert_eq!(
+            format_utc_datetime(1_709_164_800 + 3_665),
+            "2024-02-29 01:01:05 UTC"
+        );
     }
 }
