@@ -1,6 +1,6 @@
 [package]
 name = "exa-core"
-version = "0.4.6"
+version = "0.6.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Shared modular foundation library for Exa* Pumpkin MC plugins (WASM/WASI P3)"
@@ -50,6 +50,9 @@ commands = ["text"]
 # Типизированная бинарная IPC-шина v2 между плагинами Exa*
 ipc = ["dep:serde", "dep:postcard"]
 
+# Движок плейсхолдеров (%key%), встроенные переменные игрока/сервера и IPC v2 батч-протокол
+placeholders = ["ipc", "dep:serde"]
+
 # Асинхронная проверка обновлений через GitHub Releases API (wasi:http@0.3.0)
 updater = ["dep:wasi-fetch", "dep:serde", "dep:serde_json"]
 
@@ -66,6 +69,7 @@ full = [
     "gui",
     "commands",
     "ipc",
+    "placeholders",
     "updater",
     "app",
     "scoreboard",
