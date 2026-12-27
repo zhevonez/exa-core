@@ -125,6 +125,27 @@ impl SerializableNbtTree {
     }
 }
 
+/// Нормализует ключ предмета в формат `minecraft:<lower>` (если namespace не указан).
+#[must_use]
+pub fn normalize_item_key(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.contains(':') {
+        trimmed
+    } else {
+        format!("minecraft:{trimmed}")
+    }
+}
+
+/// Убирает префикс `minecraft:` для лаконичного отображения ключа предмета.
+#[must_use]
+pub fn short_item_key(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed.strip_prefix("minecraft:").unwrap_or(trimmed)
+}
+
 /// Проверяет, является ли registry key шалкером (любого цвета).
 #[must_use]
 pub fn is_shulker_box_key(registry_key: &str) -> bool {
@@ -220,6 +241,222 @@ impl ItemSnapshot {
         let updated = inject_container_slots(&base_snap.nbt, &slot_trees);
         Ok(ItemStack::from_nbt(&NbtTree::from(&updated)))
     }
+    /// Возвращает строковый идентификатор предмета (`id`), например `"minecraft:diamond"`.
+    #[must_use]
+    pub fn item_id(&self) -> Option<&str> {
+        let idx = find_compound_field(&self.nbt.tags, self.nbt.root, "id")?;
+        match self.nbt.tags.get(idx as usize)? {
+            SerializableNbtTag::StringTag(s) if !s.is_empty() => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Возвращает нормализованный `minecraft:<name>` ключ предмета.
+    #[must_use]
+    pub fn normalized_item_id(&self) -> Option<String> {
+        self.item_id().map(normalize_item_key)
+    }
+
+    /// Возвращает количество предметов в стаке (из `count` или legacy `Count`, минимум `1`).
+    #[must_use]
+    pub fn count(&self) -> u32 {
+        let idx = find_compound_field(&self.nbt.tags, self.nbt.root, "count")
+            .or_else(|| find_compound_field(&self.nbt.tags, self.nbt.root, "Count"));
+        let Some(idx) = idx else {
+            return 1;
+        };
+        match self.nbt.tags.get(idx as usize) {
+            Some(SerializableNbtTag::Int(v)) if *v > 0 => *v as u32,
+            Some(SerializableNbtTag::Byte(v)) if *v > 0 => *v as u32,
+            Some(SerializableNbtTag::Short(v)) if *v > 0 => *v as u32,
+            _ => 1,
+        }
+    }
+
+    /// Возвращает копию снимка с обновлённым количеством предметов в стаке (`1..=99`).
+    #[must_use]
+    pub fn with_count(&self, new_count: u8) -> Self {
+        let mut cloned = self.clone();
+        let clamped = i32::from(new_count.max(1));
+        if let Some(idx) = find_compound_field(&cloned.nbt.tags, cloned.nbt.root, "count") {
+            if let Some(slot) = cloned.nbt.tags.get_mut(idx as usize) {
+                *slot = SerializableNbtTag::Int(clamped);
+            }
+        } else if let Some(idx) = find_compound_field(&cloned.nbt.tags, cloned.nbt.root, "Count") {
+            if let Some(slot) = cloned.nbt.tags.get_mut(idx as usize) {
+                *slot = SerializableNbtTag::Byte(new_count.max(1) as i8);
+            }
+        } else {
+            let val_idx = cloned.nbt.tags.len() as u32;
+            cloned.nbt.tags.push(SerializableNbtTag::Int(clamped));
+            set_compound_field(&mut cloned.nbt.tags, cloned.nbt.root, "count", val_idx);
+        }
+        cloned
+    }
+
+    /// Возвращает `true`, если у предмета есть ненулевой износ (`minecraft:damage > 0` или `tag.Damage > 0`).
+    #[must_use]
+    pub fn has_damage(&self) -> bool {
+        if let Some(comp_idx) = find_compound_field(&self.nbt.tags, self.nbt.root, "components")
+            && let Some(dmg_idx) =
+                find_compound_field(&self.nbt.tags, comp_idx, "minecraft:damage")
+            && read_positive_int(&self.nbt.tags, dmg_idx)
+        {
+            return true;
+        }
+        if let Some(tag_idx) = find_compound_field(&self.nbt.tags, self.nbt.root, "tag")
+            && let Some(dmg_idx) = find_compound_field(&self.nbt.tags, tag_idx, "Damage")
+            && read_positive_int(&self.nbt.tags, dmg_idx)
+        {
+            return true;
+        }
+        false
+    }
+
+    /// Возвращает `true`, если у предмета есть любые пользовательские компоненты (`components`) или legacy `tag`.
+    #[must_use]
+    pub fn has_custom_components(&self) -> bool {
+        if let Some(comp_idx) = find_compound_field(&self.nbt.tags, self.nbt.root, "components")
+            && let Some(SerializableNbtTag::Compound(entries)) = self.nbt.tags.get(comp_idx as usize)
+            && !entries.is_empty()
+        {
+            return true;
+        }
+        if let Some(tag_idx) = find_compound_field(&self.nbt.tags, self.nbt.root, "tag")
+            && let Some(SerializableNbtTag::Compound(entries)) = self.nbt.tags.get(tag_idx as usize)
+            && !entries.is_empty()
+        {
+            return true;
+        }
+        find_compound_field(&self.nbt.tags, self.nbt.root, "BlockEntityTag").is_some()
+    }
+
+    /// Строгая проверка ванильности: валидный `id`, без износа, без кастомных компонентов/чар/имени
+    /// и без вложенных предметов контейнера. Используется для защиты `/sell` и Buy Orders от подмены.
+    #[must_use]
+    pub fn is_vanilla_unmodified(&self) -> bool {
+        if self.item_id().is_none() {
+            return false;
+        }
+        if self.has_damage() || self.has_custom_components() {
+            return false;
+        }
+        !extract_container_slots(&self.nbt, 27)
+            .into_iter()
+            .any(|s| s.is_some())
+    }
+
+    /// Короткое человекочитаемое имя ключа предмета (без `minecraft:`).
+    #[must_use]
+    pub fn short_label(&self) -> String {
+        self.item_id()
+            .map(short_item_key)
+            .unwrap_or("unknown")
+            .to_owned()
+    }
+}
+
+fn read_positive_int(tags: &[SerializableNbtTag], idx: u32) -> bool {
+    match tags.get(idx as usize) {
+        Some(SerializableNbtTag::Int(v)) => *v > 0,
+        Some(SerializableNbtTag::Short(v)) => *v > 0,
+        Some(SerializableNbtTag::Byte(v)) => *v > 0,
+        Some(SerializableNbtTag::Long(v)) => *v > 0,
+        _ => false,
+    }
+}
+
+/// Выдаёт `ItemSnapshot` в инвентарь игрока без выбрасывания на землю.
+/// Если предмет не поместился целиком, возвращает остаток в виде `Some(ItemSnapshot)`
+/// для безопасной отправки в `Mailbox`.
+pub async fn give_snapshot_or_overflow(
+    player_inv: &PlayerInventory,
+    snap: &ItemSnapshot,
+) -> Result<Option<ItemSnapshot>> {
+    let Some(stack) = snap.to_stack() else {
+        return Ok(Some(snap.clone()));
+    };
+    let Some(leftover) = player_inv.give_item(stack, false).await else {
+        return Ok(None);
+    };
+    match ItemSnapshot::from_stack(&leftover).await? {
+        Some(left_snap) => Ok(Some(left_snap)),
+        None => Ok(Some(snap.clone())),
+    }
+}
+
+/// Подсчитывает количество строго ванильных (без износа и кастомного NBT) предметов `item_id`
+/// в 36 основных слотах инвентаря игрока.
+pub async fn count_vanilla_items(player_inv: &PlayerInventory, item_id: &str) -> Result<u32> {
+    let target = normalize_item_key(item_id);
+    if target.is_empty() {
+        return Ok(0);
+    }
+    let slots = player_inv.get_storage_contents();
+    let mut total: u32 = 0;
+    for slot in slots {
+        let Some(stack) = slot else {
+            continue;
+        };
+        let Some(snap) = ItemSnapshot::from_stack(&stack).await? else {
+            continue;
+        };
+        if snap.is_vanilla_unmodified() && snap.normalized_item_id().as_deref() == Some(&target) {
+            total = total.saturating_add(snap.count());
+        }
+    }
+    Ok(total)
+}
+
+/// Изымает до `max_amount` строго ванильных предметов `item_id` из 36 основных слотов игрока
+/// и возвращает **фактически изъятое** количество.
+pub async fn take_vanilla_items(
+    player_inv: &PlayerInventory,
+    item_id: &str,
+    max_amount: u32,
+) -> Result<u32> {
+    let target = normalize_item_key(item_id);
+    if target.is_empty() || max_amount == 0 {
+        return Ok(0);
+    }
+
+    let inv = player_inv.as_inventory();
+    let slots = inv.get_storage_contents();
+    let mut taken: u32 = 0;
+
+    for (idx, slot) in slots.into_iter().enumerate() {
+        if taken >= max_amount {
+            break;
+        }
+        let Some(stack) = slot else {
+            continue;
+        };
+        let Some(snap) = ItemSnapshot::from_stack(&stack).await? else {
+            continue;
+        };
+        if !snap.is_vanilla_unmodified() || snap.normalized_item_id().as_deref() != Some(&target) {
+            continue;
+        }
+
+        let have = snap.count();
+        let need = max_amount - taken;
+        if have <= need {
+            inv.set_item(idx as u32, None).await;
+            taken = taken.saturating_add(have);
+        } else {
+            let leftover_cnt = (have - need).min(u32::from(u8::MAX)) as u8;
+            let updated = snap.with_count(leftover_cnt);
+            if let Some(updated_stack) = updated.to_stack() {
+                inv.set_item(idx as u32, Some(updated_stack)).await;
+                taken = taken.saturating_add(need);
+            }
+        }
+    }
+
+    if taken > 0 {
+        player_inv.sync();
+    }
+    Ok(taken)
 }
 
 /// Считает количество пустых слотов в основном хранилище `Inventory` (синхронно).
@@ -619,5 +856,62 @@ mod tests {
         if let Some(ref item) = slots[12] {
             assert!(item.debug_root_keys().contains(&"id".to_owned()));
         }
+    }
+
+    #[test]
+    fn vanilla_validation_rejects_damaged_and_custom_components() {
+        let plain = ItemSnapshot {
+            nbt: SerializableNbtTree {
+                root: 0,
+                tags: vec![
+                    SerializableNbtTag::Compound(vec![
+                        SerializableNbtEntry {
+                            key: "id".to_owned(),
+                            value: 1,
+                        },
+                        SerializableNbtEntry {
+                            key: "count".to_owned(),
+                            value: 2,
+                        },
+                    ]),
+                    SerializableNbtTag::StringTag("minecraft:diamond".to_owned()),
+                    SerializableNbtTag::Int(16),
+                ],
+            },
+        };
+
+        assert_eq!(plain.item_id(), Some("minecraft:diamond"));
+        assert_eq!(plain.count(), 16);
+        assert!(plain.is_vanilla_unmodified());
+        assert_eq!(plain.with_count(5).count(), 5);
+        assert_eq!(normalize_item_key("DIAMOND"), "minecraft:diamond");
+        assert_eq!(short_item_key("minecraft:diamond"), "diamond");
+
+        let damaged = ItemSnapshot {
+            nbt: SerializableNbtTree {
+                root: 0,
+                tags: vec![
+                    SerializableNbtTag::Compound(vec![
+                        SerializableNbtEntry {
+                            key: "id".to_owned(),
+                            value: 1,
+                        },
+                        SerializableNbtEntry {
+                            key: "components".to_owned(),
+                            value: 2,
+                        },
+                    ]),
+                    SerializableNbtTag::StringTag("minecraft:diamond_pickaxe".to_owned()),
+                    SerializableNbtTag::Compound(vec![SerializableNbtEntry {
+                        key: "minecraft:damage".to_owned(),
+                        value: 3,
+                    }]),
+                    SerializableNbtTag::Int(42),
+                ],
+            },
+        };
+        assert!(damaged.has_damage());
+        assert!(damaged.has_custom_components());
+        assert!(!damaged.is_vanilla_unmodified());
     }
 }

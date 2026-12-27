@@ -385,6 +385,63 @@ impl PluginFs {
         Ok(dirs)
     }
 
+    /// Рекурсивно возвращает отсортированный список относительных путей файлов
+    /// внутри подкаталога `relative` (относительно `data_dir`).
+    ///
+    /// Глубина рекурсии ограничена (до 32 уровней) для защиты от циклических симлинков.
+    /// При отсутствии каталога или отказе прав `fs.read.data` возвращает пустой список.
+    pub fn list_files_recursive(&self, relative: impl AsRef<Path>) -> Result<Vec<PathBuf>> {
+        let rel_root = relative.as_ref();
+        let abs_root = self.resolve(rel_root);
+        let mut out = Vec::new();
+        self.walk_files_recursive(&abs_root, rel_root, 0, &mut out)?;
+        out.sort();
+        Ok(out)
+    }
+
+    fn walk_files_recursive(
+        &self,
+        abs_dir: &Path,
+        rel_dir: &Path,
+        depth: usize,
+        out: &mut Vec<PathBuf>,
+    ) -> Result<()> {
+        const MAX_DEPTH: usize = 32;
+        if depth > MAX_DEPTH {
+            return Ok(());
+        }
+        let entries = match fs::read_dir(abs_dir) {
+            Ok(rd) => rd,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                self.warn_once_read(abs_dir);
+                return Ok(());
+            }
+            Err(source) => {
+                return Err(ExaError::Io {
+                    path: abs_dir.display().to_string(),
+                    source,
+                });
+            }
+        };
+
+        for entry in entries {
+            let entry = entry.map_err(|source| ExaError::Io {
+                path: abs_dir.display().to_string(),
+                source,
+            })?;
+            let path = entry.path();
+            let file_name = entry.file_name();
+            let next_rel = rel_dir.join(file_name);
+            if path.is_dir() {
+                self.walk_files_recursive(&path, &next_rel, depth + 1, out)?;
+            } else if path.is_file() {
+                out.push(next_rel);
+            }
+        }
+        Ok(())
+    }
+
     fn ensure_parent_dir(&self, path: &Path) -> Result<Option<SafeWrite>> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()

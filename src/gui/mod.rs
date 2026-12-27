@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant};
 
-use pumpkin_plugin_api::common::ClickType;
+use pumpkin_plugin_api::common::{ClickType, NbtEntry, NbtTag, NbtTree};
 use pumpkin_plugin_api::events::{
     EventHandler, EventPriority, EventRef, InventoryClickEvent, InventoryCloseEvent,
     InventoryDragEvent, PlayerLeaveEvent,
@@ -57,7 +57,13 @@ pub enum ClickPolicy {
     Editable,
 }
 
-/// Декларативное описание предмета в слоте.
+/// Декларативное описание предмета в слоте GUI.
+///
+/// Базовые поля (`item_key`, `count`, `name`, `lore`, `glint`, `italic`) применяются
+/// через нативные методы `ItemStackExt`. Расширенные 1.20.5+/1.21+ Data Components
+/// (`custom_model_data`, `item_model`, головы `skull_texture`/`skull_owner`,
+/// `dyed_color`, `hide_tooltip`, `hide_additional_tooltip`, `unbreakable`, `enchantments`)
+/// собираются через `ItemStack::from_nbt(&NbtTree)` с безопасным fallback на `ItemStack::of`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct GuiItemSpec {
     pub item_key: String,
@@ -66,6 +72,15 @@ pub struct GuiItemSpec {
     pub lore: Vec<String>,
     pub glint: bool,
     pub italic: Option<bool>,
+    pub custom_model_data: Option<i32>,
+    pub item_model: Option<String>,
+    pub skull_texture: Option<String>,
+    pub skull_owner: Option<String>,
+    pub dyed_color: Option<u32>,
+    pub hide_tooltip: bool,
+    pub hide_additional_tooltip: bool,
+    pub unbreakable: bool,
+    pub enchantments: Vec<(String, i32)>,
 }
 
 impl GuiItemSpec {
@@ -78,7 +93,28 @@ impl GuiItemSpec {
             lore: Vec::new(),
             glint: false,
             italic: Some(false),
+            custom_model_data: None,
+            item_model: None,
+            skull_texture: None,
+            skull_owner: None,
+            dyed_color: None,
+            hide_tooltip: false,
+            hide_additional_tooltip: false,
+            unbreakable: false,
+            enchantments: Vec::new(),
         }
+    }
+
+    /// Создаёт голову игрока (`minecraft:player_head`) с кастомной Base64-текстурой скина.
+    #[must_use]
+    pub fn player_head_texture(base64_texture: impl Into<String>) -> Self {
+        Self::new("minecraft:player_head", 1).skull_texture(base64_texture)
+    }
+
+    /// Создаёт голову игрока (`minecraft:player_head`) по нику владельца.
+    #[must_use]
+    pub fn player_head_owner(owner_name: impl Into<String>) -> Self {
+        Self::new("minecraft:player_head", 1).skull_owner(owner_name)
     }
 
     #[must_use]
@@ -123,8 +159,260 @@ impl GuiItemSpec {
         self
     }
 
+    /// Задаёт числовой `minecraft:custom_model_data` для ресурспаков.
+    #[must_use]
+    pub const fn custom_model_data(mut self, cmd: i32) -> Self {
+        self.custom_model_data = Some(cmd);
+        self
+    }
+
+    /// Задаёт 1.21.4+ `minecraft:item_model` (например, `"myserver:menu/shop_icon"`).
+    #[must_use]
+    pub fn item_model(mut self, model: impl Into<String>) -> Self {
+        self.item_model = Some(model.into());
+        self
+    }
+
+    /// Задаёт Base64-текстуру головы (`minecraft:profile` -> `properties[textures]`).
+    #[must_use]
+    pub fn skull_texture(mut self, base64: impl Into<String>) -> Self {
+        self.skull_texture = Some(base64.into());
+        self
+    }
+
+    /// Задаёт ник владельца головы (`minecraft:profile` -> `name`).
+    #[must_use]
+    pub fn skull_owner(mut self, owner: impl Into<String>) -> Self {
+        self.skull_owner = Some(owner.into());
+        self
+    }
+
+    /// Задаёт RGB-цвет окрашиваемых предметов (`minecraft:dyed_color`, `0xRRGGBB`).
+    #[must_use]
+    pub const fn dyed_color(mut self, rgb: u32) -> Self {
+        self.dyed_color = Some(rgb & 0x00FF_FFFF);
+        self
+    }
+
+    /// Задаёт RGB-цвет окрашиваемых предметов из HEX-строки (`"#FF5500"` или `"FF5500"`).
+    #[must_use]
+    pub fn dyed_color_hex(mut self, hex: &str) -> Self {
+        if let Some(rgb) = parse_rgb_hex(hex) {
+            self.dyed_color = Some(rgb);
+        }
+        self
+    }
+
+    /// Полностью скрывает всплывающую подсказку предмета (`minecraft:hide_tooltip` / `tooltip_display`).
+    #[must_use]
+    pub const fn hide_tooltip(mut self, enabled: bool) -> Self {
+        self.hide_tooltip = enabled;
+        self
+    }
+
+    /// Скрывает дополнительные строки подсказки (атрибуты меча/брони, эффекты зелий и т.д.).
+    #[must_use]
+    pub const fn hide_additional_tooltip(mut self, enabled: bool) -> Self {
+        self.hide_additional_tooltip = enabled;
+        self
+    }
+
+    /// Удобный псевдоним для [`Self::hide_additional_tooltip`].
+    #[must_use]
+    pub const fn hide_attributes(self, enabled: bool) -> Self {
+        self.hide_additional_tooltip(enabled)
+    }
+
+    /// Помечает предмет неразрушимым (`minecraft:unbreakable`).
+    #[must_use]
+    pub const fn unbreakable(mut self, enabled: bool) -> Self {
+        self.unbreakable = enabled;
+        self
+    }
+
+    /// Добавляет зачарование (например, `("minecraft:sharpness", 5)` или `("unbreaking", 3)`).
+    #[must_use]
+    pub fn enchantment(mut self, id: impl Into<String>, level: i32) -> Self {
+        self.enchantments.push((id.into(), level));
+        self
+    }
+
+    /// Возвращает `true`, если заданы расширенные Data Components, требующие сборки через `NbtTree`.
+    #[must_use]
+    pub fn has_rich_components(&self) -> bool {
+        self.custom_model_data.is_some()
+            || self.item_model.is_some()
+            || self.skull_texture.is_some()
+            || self.skull_owner.is_some()
+            || self.dyed_color.is_some()
+            || self.hide_tooltip
+            || self.hide_additional_tooltip
+            || self.unbreakable
+            || !self.enchantments.is_empty()
+    }
+
+    /// Собирает `NbtTree` формата 1.20.5+/1.21+ (`id`, `count`, `components`) для `ItemStack::from_nbt`.
+    #[must_use]
+    pub fn build_components_nbt(&self) -> NbtTree {
+        // Резервируем слот 0 под корневой Compound.
+        let mut tags: Vec<NbtTag> = vec![NbtTag::Compound(Vec::new())];
+
+        let push_tag = |tags: &mut Vec<NbtTag>, tag: NbtTag| -> u32 {
+            let idx = tags.len() as u32;
+            tags.push(tag);
+            idx
+        };
+
+        let norm_id = normalize_resource_id(&self.item_key);
+        let id_idx = push_tag(&mut tags, NbtTag::StringTag(norm_id));
+        let count_idx = push_tag(&mut tags, NbtTag::Int(i32::from(self.count.max(1))));
+
+        let mut root_entries = vec![
+            NbtEntry {
+                key: "id".to_owned(),
+                value: id_idx,
+            },
+            NbtEntry {
+                key: "count".to_owned(),
+                value: count_idx,
+            },
+        ];
+
+        let mut comp_entries: Vec<NbtEntry> = Vec::new();
+
+        if let Some(cmd) = self.custom_model_data {
+            let v = push_tag(&mut tags, NbtTag::Int(cmd));
+            comp_entries.push(NbtEntry {
+                key: "minecraft:custom_model_data".to_owned(),
+                value: v,
+            });
+        }
+
+        if let Some(ref model) = self.item_model {
+            let v = push_tag(&mut tags, NbtTag::StringTag(normalize_resource_id(model)));
+            comp_entries.push(NbtEntry {
+                key: "minecraft:item_model".to_owned(),
+                value: v,
+            });
+        }
+
+        if self.skull_owner.is_some() || self.skull_texture.is_some() {
+            let mut profile_entries: Vec<NbtEntry> = Vec::new();
+            if let Some(ref owner) = self.skull_owner {
+                let v = push_tag(&mut tags, NbtTag::StringTag(owner.clone()));
+                profile_entries.push(NbtEntry {
+                    key: "name".to_owned(),
+                    value: v,
+                });
+            }
+            if let Some(ref b64) = self.skull_texture {
+                let prop_name = push_tag(&mut tags, NbtTag::StringTag("textures".to_owned()));
+                let prop_val = push_tag(&mut tags, NbtTag::StringTag(b64.clone()));
+                let prop_compound = push_tag(
+                    &mut tags,
+                    NbtTag::Compound(vec![
+                        NbtEntry {
+                            key: "name".to_owned(),
+                            value: prop_name,
+                        },
+                        NbtEntry {
+                            key: "value".to_owned(),
+                            value: prop_val,
+                        },
+                    ]),
+                );
+                let props_list = push_tag(&mut tags, NbtTag::ListTag(vec![prop_compound]));
+                profile_entries.push(NbtEntry {
+                    key: "properties".to_owned(),
+                    value: props_list,
+                });
+            }
+            let profile_idx = push_tag(&mut tags, NbtTag::Compound(profile_entries));
+            comp_entries.push(NbtEntry {
+                key: "minecraft:profile".to_owned(),
+                value: profile_idx,
+            });
+        }
+
+        if let Some(rgb) = self.dyed_color {
+            let v = push_tag(&mut tags, NbtTag::Int((rgb & 0x00FF_FFFF) as i32));
+            comp_entries.push(NbtEntry {
+                key: "minecraft:dyed_color".to_owned(),
+                value: v,
+            });
+        }
+
+        if self.hide_tooltip {
+            let empty = push_tag(&mut tags, NbtTag::Compound(Vec::new()));
+            comp_entries.push(NbtEntry {
+                key: "minecraft:hide_tooltip".to_owned(),
+                value: empty,
+            });
+            let hide_flag = push_tag(&mut tags, NbtTag::Byte(1));
+            let display = push_tag(
+                &mut tags,
+                NbtTag::Compound(vec![NbtEntry {
+                    key: "hide_tooltip".to_owned(),
+                    value: hide_flag,
+                }]),
+            );
+            comp_entries.push(NbtEntry {
+                key: "minecraft:tooltip_display".to_owned(),
+                value: display,
+            });
+        }
+
+        if self.hide_additional_tooltip {
+            let empty = push_tag(&mut tags, NbtTag::Compound(Vec::new()));
+            comp_entries.push(NbtEntry {
+                key: "minecraft:hide_additional_tooltip".to_owned(),
+                value: empty,
+            });
+        }
+
+        if self.unbreakable {
+            let empty = push_tag(&mut tags, NbtTag::Compound(Vec::new()));
+            comp_entries.push(NbtEntry {
+                key: "minecraft:unbreakable".to_owned(),
+                value: empty,
+            });
+        }
+
+        if !self.enchantments.is_empty() {
+            let mut ench_entries = Vec::with_capacity(self.enchantments.len());
+            for (ench_id, level) in &self.enchantments {
+                let lvl_idx = push_tag(&mut tags, NbtTag::Int(*level));
+                ench_entries.push(NbtEntry {
+                    key: normalize_resource_id(ench_id),
+                    value: lvl_idx,
+                });
+            }
+            let ench_idx = push_tag(&mut tags, NbtTag::Compound(ench_entries));
+            comp_entries.push(NbtEntry {
+                key: "minecraft:enchantments".to_owned(),
+                value: ench_idx,
+            });
+        }
+
+        if !comp_entries.is_empty() {
+            let comp_idx = push_tag(&mut tags, NbtTag::Compound(comp_entries));
+            root_entries.push(NbtEntry {
+                key: "components".to_owned(),
+                value: comp_idx,
+            });
+        }
+
+        tags[0] = NbtTag::Compound(root_entries);
+        NbtTree { root: 0, tags }
+    }
+
     pub async fn build_stack(&self) -> ItemStack {
-        let item = ItemStack::of(&self.item_key, self.count);
+        let item = if self.has_rich_components() {
+            let tree = self.build_components_nbt();
+            ItemStack::from_nbt(&tree).unwrap_or_else(|| ItemStack::of(&self.item_key, self.count))
+        } else {
+            ItemStack::of(&self.item_key, self.count)
+        };
         if let Some(ref name) = self.name {
             let mut comp = make_component(name);
             if let Some(it) = self.italic {
@@ -151,6 +439,26 @@ impl GuiItemSpec {
         }
         item
     }
+}
+
+fn normalize_resource_id(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.contains(':') {
+        trimmed
+    } else {
+        format!("minecraft:{trimmed}")
+    }
+}
+
+/// Парсит HEX-цвет `"#RRGGBB"` или `"RRGGBB"` в `0x00RRGGBB`.
+#[must_use]
+pub fn parse_rgb_hex(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim();
+    let clean = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if clean.len() != 6 {
+        return None;
+    }
+    u32::from_str_radix(clean, 16).ok()
 }
 
 /// Содержимое одного слота GUI.
@@ -1646,5 +1954,48 @@ mod tests {
         assert_eq!(translate_bottom_slot(54, 81), Some(0));
         assert_eq!(translate_bottom_slot(54, 89), Some(8));
         assert_eq!(translate_bottom_slot(54, -1), None);
+    }
+
+    #[test]
+    fn gui_item_spec_rich_components_and_hex() {
+        assert_eq!(parse_rgb_hex("#FF5500"), Some(0xFF5500));
+        assert_eq!(parse_rgb_hex("00aaff"), Some(0x00AAFF));
+        assert_eq!(parse_rgb_hex("#FFF"), None);
+
+        let plain = GuiItemSpec::new("minecraft:diamond", 1);
+        assert!(!plain.has_rich_components());
+
+        let rich = GuiItemSpec::player_head_texture("eyJ0ZXh0dXJlcyI6e319")
+            .custom_model_data(1001)
+            .item_model("exa:menu/crown")
+            .dyed_color_hex("#123456")
+            .hide_tooltip(true)
+            .hide_attributes(true)
+            .unbreakable(true)
+            .enchantment("unbreaking", 3);
+        assert!(rich.has_rich_components());
+
+        let tree = rich.build_components_nbt();
+        assert_eq!(tree.root, 0);
+        let NbtTag::Compound(ref root_entries) = tree.tags[0] else {
+            panic!("expected root compound");
+        };
+        let comp_entry = root_entries
+            .iter()
+            .find(|e| e.key == "components")
+            .expect("components entry missing");
+        let NbtTag::Compound(ref comps) = tree.tags[comp_entry.value as usize] else {
+            panic!("expected components compound");
+        };
+        let keys: Vec<&str> = comps.iter().map(|e| e.key.as_str()).collect();
+        assert!(keys.contains(&"minecraft:custom_model_data"));
+        assert!(keys.contains(&"minecraft:item_model"));
+        assert!(keys.contains(&"minecraft:profile"));
+        assert!(keys.contains(&"minecraft:dyed_color"));
+        assert!(keys.contains(&"minecraft:hide_tooltip"));
+        assert!(keys.contains(&"minecraft:tooltip_display"));
+        assert!(keys.contains(&"minecraft:hide_additional_tooltip"));
+        assert!(keys.contains(&"minecraft:unbreakable"));
+        assert!(keys.contains(&"minecraft:enchantments"));
     }
 }

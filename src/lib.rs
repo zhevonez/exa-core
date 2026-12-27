@@ -56,6 +56,9 @@ pub mod commands;
 #[cfg(feature = "ipc")]
 pub mod ipc_bus;
 
+#[cfg(feature = "placeholders")]
+pub mod placeholders;
+
 #[cfg(feature = "updater")]
 pub mod updater;
 
@@ -163,7 +166,10 @@ pub mod prelude {
     };
 
     #[cfg(feature = "config")]
-    pub use crate::config::JsonConfig;
+    pub use crate::config::{
+        ConfigFileError, DirLoadReport, JsonConfig, LoadedConfigFile, ensure_default_file,
+        load_json_dir, parse_jsonc, strip_jsonc,
+    };
 
     #[cfg(feature = "storage")]
     pub use crate::name_cache::PlayerNameCache;
@@ -195,8 +201,9 @@ pub mod prelude {
     #[cfg(feature = "nbt")]
     pub use crate::item_snapshot::{
         ItemSnapshot, SerializableNbtEntry, SerializableNbtTag, SerializableNbtTree,
-        can_fit_slots, count_empty_player_slots, count_empty_slots, extract_container_slots,
-        inject_container_slots, is_shulker_box_key,
+        can_fit_slots, count_empty_player_slots, count_empty_slots, count_vanilla_items,
+        extract_container_slots, give_snapshot_or_overflow, inject_container_slots,
+        is_shulker_box_key, normalize_item_key, short_item_key, take_vanilla_items,
     };
 
     #[cfg(feature = "gui")]
@@ -204,7 +211,7 @@ pub mod prelude {
         AnyGuiScreen, ClickOutcome, ClickPolicy, ConfirmScreen, ConfirmationScreen, EditableCheck,
         EditableGuard, GuiCanvas, GuiClickContext, GuiCloseContext, GuiCloseReason, GuiContext,
         GuiItemSpec, GuiManager, GuiScreen, GuiSlot, PAGED_28_SLOTS, PagedListScreen, Pagination,
-        screen_slot_count, translate_bottom_slot,
+        parse_rgb_hex, screen_slot_count, translate_bottom_slot,
     };
 
     #[cfg(any(feature = "gui", feature = "commands"))]
@@ -224,6 +231,14 @@ pub mod prelude {
 
     #[cfg(feature = "ipc")]
     pub use crate::ipc_bus::{ExaIpcRouter, IpcError, IpcErrorCode, IpcRequest, IpcResult};
+
+    #[cfg(feature = "placeholders")]
+    pub use crate::placeholders::{
+        ExaIpcPlaceholderProvider, PLACEHOLDER_RESOLVE_OP, PlaceholderBatchReq,
+        PlaceholderBatchResp, PlaceholderContext, PlaceholderEngine, PlaceholderProvider,
+        PlaceholderSnapshot, apply_placeholders, collect_unique_placeholders,
+        extract_placeholders, register_placeholder_endpoint, resolve_builtin_placeholder,
+    };
 
     #[cfg(feature = "updater")]
     pub use crate::updater::{GitHubUpdater, UpdateCheckResult, UpdateInfo};

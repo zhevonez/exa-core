@@ -561,6 +561,7 @@ impl SpatialJournal {
     }
 
     /// Записывает событие с текущим Unix-временем в буфер памяти (O(1), строго без дискового I/O).
+    #[allow(clippy::too_many_arguments)]
     pub fn record(
         &self,
         world: &str,
@@ -1145,8 +1146,13 @@ impl SpatialJournal {
                 })?;
             total_read = total_read.saturating_add(aligned_size as u64);
 
-            for raw in buf[..aligned_size].chunks_exact(JOURNAL_RECORD_SIZE).rev() {
-                if !on_record(raw) {
+            for raw in buf[..aligned_size]
+                .as_chunks::<JOURNAL_RECORD_SIZE>()
+                .0
+                .iter()
+                .rev()
+            {
+                if !on_record(raw.as_slice()) {
                     return Ok((total_read, false));
                 }
             }
@@ -1185,7 +1191,7 @@ impl SpatialJournal {
             }
 
             let usable = valid_len - (valid_len % JOURNAL_RECORD_SIZE);
-            for raw in chunk[..usable].chunks_exact(JOURNAL_RECORD_SIZE) {
+            for raw in chunk[..usable].as_chunks::<JOURNAL_RECORD_SIZE>().0 {
                 let ts = u64::from_be_bytes([
                     raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
                 ]);
